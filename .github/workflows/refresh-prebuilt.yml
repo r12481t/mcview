@@ -1,0 +1,53 @@
+name: Refresh prebuilt binary
+
+# The repository keeps a prebuilt `mcview-linux-x86_64` executable for users who
+# do not want to build from source. This workflow rebuilds it from the current
+# source on every push to main and commits the refreshed binary back, so the
+# checked-in binary never goes stale. It can also be triggered manually.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  refresh:
+    name: Rebuild and commit prebuilt binary
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: mcview-refresh-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            mcview-refresh-${{ runner.os }}-
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Refresh checked-in prebuilt binary
+        run: |
+          set -euo pipefail
+          cp target/release/mcview mcview-linux-x86_64
+          chmod +x mcview-linux-x86_64
+          if git diff --quiet -- mcview-linux-x86_64; then
+            echo "Prebuilt binary is already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "49699333+github-actions[bot]@users.noreply.github.com"
+          git add mcview-linux-x86_64
+          git commit -m "chore: refresh prebuilt mcview-linux-x86_64 binary"
+          git push

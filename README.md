@@ -125,12 +125,18 @@ Many details remain approximate: UV rotations, biome/tint colors, animated textu
 
 ## Project layout
 
-- `src/main.rs` — CLI, schematic readers, geometry, renderer, scene JSON, tests.
+- `src/main.rs` — CLI entry point and top-level test module.
+- `src/nbt.rs` — NBT (Named Binary Tag) reader used by both schematic formats.
+- `src/schematic.rs` — Litematica and Sponge schematic loaders, plus their fixture-based tests.
+- `src/geometry.rs` — microcell block geometry and fallback colors for blocks without assets.
+- `src/model.rs` — Minecraft model/texture resolution from `assets/minecraft`.
+- `src/render.rs` — software rasterizer (depth buffer, supersampling, cutaway views).
+- `src/scene.rs` — `scene.json` export and heuristic diagnostics.
 - `extract_minecraft_assets.py` — local Java JAR asset extractor.
 - `render.sh` — convenience wrapper around `cargo run --release`.
 - `mcview-linux-x86_64` — prebuilt Linux x86_64 executable (no build step required).
 - `docs/` — additional documentation.
-- `.github/` — CI workflow and issue/PR templates.
+- `.github/` — CI, release, and prebuilt-refresh workflows, plus issue/PR templates.
 
 ## Testing
 
@@ -138,7 +144,16 @@ Many details remain approximate: UV rotations, biome/tint colors, animated textu
 cargo test
 ```
 
-The test suite covers block shapes (slabs, stairs, trapdoors, fences, crops), texture alias resolution, per-face UV mapping, blockstate variant selection, Sponge palette/varint loading, scene JSON export, and diagnostics.
+The test suite covers block shapes (slabs, stairs, trapdoors, fences, crops), texture alias resolution, per-face UV mapping, blockstate variant selection, scene JSON export, and diagnostics. Schematic loading is tested with real-format fixtures: in-memory, gzip-compressed Litematica and Sponge files are built byte-for-byte and loaded through the production `load()` path, covering palette decoding, bit-packed `BlockStates`, multi-byte Sponge varints, and packed-index position mapping.
+
+## Releases
+
+Pushing a `v*` tag triggers the Release workflow (`.github/workflows/release.yml`), which runs the test suite, builds a release binary, and publishes a GitHub release with these assets:
+
+- `mcview-linux-x86_64` — the Linux x86_64 binary, the same artifact the repository ships.
+- `mcview-linux-x86_64.tar.gz` — a portable archive of the same binary.
+
+To keep the checked-in `mcview-linux-x86_64` from going stale, the Refresh prebuilt binary workflow (`.github/workflows/refresh-prebuilt.yml`) rebuilds it from the current source on every push to `main` (and can also be triggered manually from the Actions tab) and commits the refreshed binary back automatically.
 
 ## FAQ
 

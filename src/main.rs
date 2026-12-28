@@ -1,146 +1,576 @@
-use anyhow::{anyhow, bail, Context, Result};
-use flate2::read::GzDecoder;
-use image::{imageops, Rgba, RgbaImage};
-use std::{collections::HashMap, env, fs::{self, File}, io::{Cursor, Read}, path::PathBuf, sync::{Arc, OnceLock}};
+//! mcview — local multi-angle renderer for Minecraft Litematica and Sponge schematics.
 
-const MAX_NBT: usize = 512 * 1024 * 1024;
-const MAX_VOLUME: usize = 4_000_000;
-const MICRO: i32 = 4;
+mod geometry;
+mod model;
+mod nbt;
+mod render;
+mod scene;
+mod schematic;
 
-#[allow(dead_code)]
-enum Tag { Byte(i8), Short(i16), Int(i32), Long(i64), Float(f32), Double(f64), ByteArray(Vec<i8>), String(String), List(Vec<Tag>), Compound(HashMap<String,Tag>), IntArray(Vec<i32>), LongArray(Vec<i64>) }
-struct Nbt<'a>{r:Cursor<&'a [u8]>}
-impl<'a>Nbt<'a>{
- fn new(b:&'a[u8])->Self{Self{r:Cursor::new(b)}}
- fn u8(&mut self)->Result<u8>{let mut b=[0];self.r.read_exact(&mut b)?;Ok(b[0])}
- fn i8(&mut self)->Result<i8>{Ok(self.u8()? as i8)}
- fn i16(&mut self)->Result<i16>{let mut b=[0;2];self.r.read_exact(&mut b)?;Ok(i16::from_be_bytes(b))}
- fn i32(&mut self)->Result<i32>{let mut b=[0;4];self.r.read_exact(&mut b)?;Ok(i32::from_be_bytes(b))}
- fn i64(&mut self)->Result<i64>{let mut b=[0;8];self.r.read_exact(&mut b)?;Ok(i64::from_be_bytes(b))}
- fn string(&mut self)->Result<String>{let n=self.i16()? as usize;if n>1_000_000{bail!("NBT string too long")}let mut b=vec![0;n];self.r.read_exact(&mut b)?;Ok(String::from_utf8_lossy(&b).into_owned())}
- fn len(&mut self)->Result<usize>{let n=self.i32()?;if n<0||n as usize>MAX_VOLUME*64{bail!("invalid NBT collection length {n}")}Ok(n as usize)}
- fn payload(&mut self,id:u8,depth:u8)->Result<Tag>{if depth>64{bail!("NBT nesting limit")};Ok(match id{
- 1=>Tag::Byte(self.i8()?),2=>Tag::Short(self.i16()?),3=>Tag::Int(self.i32()?),4=>Tag::Long(self.i64()?),
- 5=>Tag::Float(f32::from_bits(self.i32()? as u32)),6=>Tag::Double(f64::from_bits(self.i64()? as u64)),
- 7=>{let n=self.len()?;let mut v=Vec::with_capacity(n);for _ in 0..n{v.push(self.i8()?)}Tag::ByteArray(v)},8=>Tag::String(self.string()?),
- 9=>{let child=self.u8()?;let n=self.len()?;let mut v=Vec::with_capacity(n);for _ in 0..n{v.push(self.payload(child,depth+1)?)}Tag::List(v)},
- 10=>{let mut m=HashMap::new();loop{let child=self.u8()?;if child==0{break}let key=self.string()?;m.insert(key,self.payload(child,depth+1)?);}Tag::Compound(m)},
- 11=>{let n=self.len()?;let mut v=Vec::with_capacity(n);for _ in 0..n{v.push(self.i32()?)}Tag::IntArray(v)},
- 12=>{let n=self.len()?;let mut v=Vec::with_capacity(n);for _ in 0..n{v.push(self.i64()?)}Tag::LongArray(v)},
- _=>bail!("unknown NBT tag {id}")})}
- fn root(mut self)->Result<Tag>{if self.u8()?!=10{bail!("root tag is not a compound")}let _=self.string()?;self.payload(10,0)}
+use anyhow::{anyhow, bail, Result};
+use model::init_textures;
+use render::{contact, render, top, upper_cutaway_world, V};
+use schematic::load;
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+fn main() -> Result<()> {
+    let a: Vec<String> = env::args().skip(1).collect();
+    if a.is_empty() || a.iter().any(|x| x == "--help" || x == "-h") {
+        println!(
+            "mcview <build.litematic|build.schem> [output-dir] [--textures ASSETS_DIR] [--hide-candidate roof_candidate|wall_candidate|floor_candidate] [--hide-block NAME] [--hide-region x1,y1,z1:x2,y2,z2]\nWrites standard preview views, scene.json, and selection_cutaway.png when hide options are supplied."
+        );
+        return Ok(());
+    }
+    let input = PathBuf::from(&a[0]);
+    let mut out = PathBuf::from("mcview-out");
+    let mut i = 1;
+    if i < a.len() && !a[i].starts_with("--") {
+        out = PathBuf::from(&a[i]);
+        i += 1;
+    }
+    let (mut candidates, mut names, mut regions, mut texture_path) = (
+        Vec::<String>::new(),
+        Vec::<String>::new(),
+        Vec::<([i32; 3], [i32; 3])>::new(),
+        None::<PathBuf>,
+    );
+    while i < a.len() {
+        let flag = &a[i];
+        i += 1;
+        if i >= a.len() {
+            bail!("missing value for {flag}");
+        }
+        let val = &a[i];
+        i += 1;
+        match flag.as_str() {
+            "--textures" => texture_path = Some(PathBuf::from(val)),
+            "--hide-candidate" => {
+                if !["roof_candidate", "wall_candidate", "floor_candidate"].contains(&val.as_str())
+                {
+                    bail!("unknown candidate group {val}");
+                }
+                candidates.push(val.clone());
+            }
+            "--hide-block" => names.push(val.strip_prefix("minecraft:").unwrap_or(val).to_owned()),
+            "--hide-region" => {
+                let mut halves = val.split(':');
+                let parse = |s: &str| -> Result<[i32; 3]> {
+                    let v: Vec<i32> = s
+                        .split(',')
+                        .map(str::parse)
+                        .collect::<std::result::Result<_, _>>()?;
+                    if v.len() != 3 {
+                        bail!("region endpoint needs x,y,z");
+                    }
+                    Ok([v[0], v[1], v[2]])
+                };
+                let lo = parse(halves.next().unwrap_or(""))?;
+                let hi = parse(
+                    halves
+                        .next()
+                        .ok_or_else(|| anyhow!("region needs min:max"))?,
+                )?;
+                if halves.next().is_some() {
+                    bail!("region format is x1,y1,z1:x2,y2,z2");
+                }
+                regions.push((lo, hi));
+            }
+            _ => bail!("unknown option {flag}"),
+        }
+    }
+
+    fs::create_dir_all(&out)?;
+    let world = load(&input)?;
+    if let Some(path) = &texture_path {
+        init_textures(path, &world)?;
+    }
+    let scene = scene::scene_json(&world, &input.to_string_lossy())?;
+    fs::write(out.join("scene.json"), scene)?;
+    let mut imgs = Vec::new();
+    for v in V {
+        let im = render(&world, v, 960, 720);
+        im.save(out.join(format!("{}.png", v.name)))?;
+        imgs.push((v.name.to_string(), im));
+    }
+    let im = top(&world, 960, 720);
+    im.save(out.join("top.png"))?;
+    imgs.push(("top".into(), im));
+    let upper = upper_cutaway_world(&world);
+    let im = render(&upper, V[1], 960, 720);
+    im.save(out.join("upper_cutaway.png"))?;
+    imgs.push(("upper_cutaway".into(), im));
+    let miny = world.keys().map(|p| p.1).min().unwrap_or(0);
+    let maxy = world.keys().map(|p| p.1).max().unwrap_or(miny);
+    let minz = world.keys().map(|p| p.2).min().unwrap_or(0);
+    let maxz = world.keys().map(|p| p.2).max().unwrap_or(minz);
+    let zcut = (minz + maxz) / 2;
+    let front: schematic::World = world
+        .iter()
+        .filter(|((_, _, z), _)| *z <= zcut)
+        .map(|(p, c)| (*p, c.clone()))
+        .collect();
+    let im = render(&front, V[2], 960, 720);
+    im.save(out.join("front_cutaway.png"))?;
+    imgs.push(("front_cutaway".into(), im));
+    if !candidates.is_empty() || !names.is_empty() || !regions.is_empty() {
+        let min = [0, 1, 2].map(|j| world.keys().map(|p| [p.0, p.1, p.2][j]).min().unwrap_or(0));
+        let max = [0, 1, 2].map(|j| world.keys().map(|p| [p.0, p.1, p.2][j]).max().unwrap_or(0));
+        let selected: schematic::World = world
+            .iter()
+            .filter(|(&(x, y, z), c)| {
+                let n = c
+                    .state
+                    .name
+                    .strip_prefix("minecraft:")
+                    .unwrap_or(&c.state.name);
+                let mut gs = Vec::new();
+                if y >= min[1] + (max[1] - min[1]) * 2 / 3
+                    && (n.ends_with("_stairs") || n.ends_with("_slab") || n.contains("roof"))
+                {
+                    gs.push("roof_candidate");
+                }
+                if y <= min[1] + (max[1] - min[1]) / 5
+                    && (n.contains("planks")
+                        || n.contains("stone")
+                        || n.contains("log")
+                        || n.contains("dirt"))
+                {
+                    gs.push("floor_candidate");
+                }
+                let boundary = x == min[0] || x == max[0] || z == min[2] || z == max[2];
+                if boundary
+                    && y > min[1] + (max[1] - min[1]) / 5
+                    && y < max[1]
+                    && (n.contains("planks")
+                        || n.contains("stone")
+                        || n.contains("log")
+                        || n.ends_with("_glass")
+                        || n.ends_with("_pane"))
+                {
+                    gs.push("wall_candidate");
+                }
+                let group_hit = candidates.iter().any(|g| gs.contains(&g.as_str()));
+                let name_hit = names.iter().any(|q| n == q);
+                let region_hit = regions.iter().any(|(lo, hi)| {
+                    (0..3).all(|j| {
+                        [x, y, z][j] >= lo[j].min(hi[j]) && [x, y, z][j] <= lo[j].max(hi[j])
+                    })
+                });
+                !(group_hit || name_hit || region_hit)
+            })
+            .map(|(p, c)| (*p, c.clone()))
+            .collect();
+        let im = render(&selected, V[1], 960, 720);
+        im.save(out.join("selection_cutaway.png"))?;
+        imgs.push(("selection_cutaway".into(), im));
+    } else {
+        let _ = fs::remove_file(out.join("selection_cutaway.png"));
+    }
+    let mut y = miny;
+    while y <= maxy {
+        let layer: schematic::World = world
+            .iter()
+            .filter(|((_, yy, _), _)| *yy == y)
+            .map(|(p, c)| (*p, c.clone()))
+            .collect();
+        top(&layer, 960, 720).save(out.join(format!("layer_y{y:02}.png")))?;
+        y += 3;
+    }
+    contact(&imgs).save(out.join("contact_sheet.png"))?;
+    println!("Visual previews saved in {}", out.display());
+    Ok(())
 }
-fn comp(t:&Tag)->Result<&HashMap<String,Tag>>{if let Tag::Compound(v)=t{Ok(v)}else{bail!("expected compound")}}
-fn get<'a>(m:&'a HashMap<String,Tag>,k:&str)->Result<&'a Tag>{m.get(k).ok_or_else(||anyhow!("missing field {k}"))}
-fn num(t:&Tag)->Result<i32>{match t{Tag::Int(v)=>Ok(*v),Tag::Short(v)=>Ok(*v as i32),Tag::Byte(v)=>Ok(*v as i32),Tag::Long(v)=>Ok(*v as i32),_=>bail!("expected integer")}}
-fn text(t:&Tag)->Result<&str>{if let Tag::String(s)=t{Ok(s)}else{bail!("expected string")}}
-fn list(t:&Tag)->Result<&[Tag]>{if let Tag::List(v)=t{Ok(v)}else{bail!("expected list")}}
-fn longs(t:&Tag)->Result<&[i64]>{if let Tag::LongArray(v)=t{Ok(v)}else{bail!("expected long array")}}
-fn vec3(t:&Tag)->Result<[i32;3]>{let m=comp(t)?;Ok([num(get(m,"x")?)?,num(get(m,"y")?)?,num(get(m,"z")?)?])}
-#[derive(Clone)]struct State{name:String,props:HashMap<String,String>}
-impl State{fn p<'a>(&'a self,k:&str,d:&'a str)->&'a str{self.props.get(k).map(String::as_str).unwrap_or(d)}fn air(&self)->bool{matches!(self.name.as_str(),"minecraft:air"|"minecraft:cave_air"|"minecraft:void_air")}}
-#[derive(Clone)]struct Cell{color:[u8;3],alpha:u8,state:State}
-type World=HashMap<(i32,i32,i32),Cell>;
-fn color(s:&State)->([u8;3],u8){let n=s.name.strip_prefix("minecraft:").unwrap_or(&s.name);let c=match n{
- "stone_bricks"=>[121,124,128],"mossy_stone_bricks"=>[100,111,100],"cracked_stone_bricks"=>[111,114,117],"cobblestone"=>[112,113,111],"deepslate_bricks"=>[65,68,75],"obsidian"=>[37,28,63],"nether_portal"=>[171,78,210],
- "spruce_planks"|"spruce_stairs"|"spruce_slab"=>[151,103,64],"dark_oak_planks"|"dark_oak_stairs"|"dark_oak_slab"=>[91,61,39],"spruce_log"=>[101,72,46],"dark_oak_log"=>[72,49,31],"oak_log"=>[139,111,76],
- "glass"=>[150,211,224],"glass_pane"=>[158,221,233],"water"=>[63,118,228],"farmland"=>[114,76,51],"dirt"=>[127,91,59],"grass_block"=>[96,142,72],"sand"=>[209,195,137],
- "wheat"=>[201,173,74],"carrots"=>[91,151,52],"potatoes"=>[145,141,67],"sugar_cane"=>[107,166,74],"furnace"=>[102,106,110],"blast_furnace"=>[96,101,105],"smoker"=>[111,83,63],
- "chest"=>[169,110,50],"barrel"=>[133,87,50],"crafting_table"=>[139,93,52],"lantern"=>[255,190,74],"soul_lantern"=>[87,190,207],"campfire"=>[222,129,49],
- "flowering_azalea_leaves"|"azalea_leaves"=>[78,137,74],"red_bed"=>[190,59,58],"blue_bed"=>[52,99,180],"gray_carpet"=>[99,99,102],"bookshelf"=>[140,97,57],"spruce_fence"=>[127,88,54],"dark_oak_fence"=>[77,51,34],"spruce_fence_gate"=>[119,83,51],"stone_brick_wall"=>[113,116,121],"spruce_trapdoor"=>[139,96,56],"dark_oak_trapdoor"=>[84,57,38],"ladder"=>[156,119,76],"chain"=>[102,105,109],"potted_azalea_bush"=>[91,142,78],"potted_poppy"|"poppy"=>[198,67,66],
- _ if n.contains("leaves")=>[75,137,77],_ if n.contains("flower")=>[204,107,143],_ if n.contains("stairs")=>[129,91,60],_ if n.contains("planks")=>[145,99,60],_ if n.contains("log")=>[105,75,48],_=>[154,143,122]};
- let a=if n=="water"{220}else if matches!(n,"glass"|"glass_pane"|"nether_portal"){190}else{255};(c,a)}
-fn parse_palette_state(raw:&str)->State{let mut name=raw;let mut props=HashMap::new();if let Some(open)=raw.find('['){name=&raw[..open];if let Some(body)=raw.get(open+1..raw.rfind(']').unwrap_or(raw.len())){for pair in body.split(','){if let Some((k,v))=pair.split_once('='){props.insert(k.to_owned(),v.to_owned());}}}}State{name:name.to_owned(),props}}
-fn load_sponge(root:&Tag)->Result<World>{let r=comp(root)?;let width=num(get(r,"Width")?)? as u16 as usize;let height=num(get(r,"Height")?)? as u16 as usize;let length=num(get(r,"Length")?)? as u16 as usize;let volume=width.checked_mul(height).and_then(|v|v.checked_mul(length)).ok_or_else(||anyhow!("schematic volume overflow"))?;if volume==0||volume>MAX_VOLUME{bail!("Sponge schematic exceeds preview size limit")};let pal=comp(get(r,"Palette")?)?;let mut states=vec![None;pal.len()];for(raw,idtag)in pal{let id=num(idtag)?;if id<0||id as usize>=states.len(){bail!("invalid Sponge palette id {id}")}states[id as usize]=Some(parse_palette_state(raw));}if states.iter().any(Option::is_none){bail!("Sponge palette ids must be contiguous from zero")};let Tag::ByteArray(bytes)=get(r,"BlockData")? else{bail!("Sponge BlockData must be a byte array")};let mut indices=Vec::with_capacity(volume);let(mut cursor,mut val,mut shift)=(0usize,0u32,0u32);while indices.len()<volume{let b=*bytes.get(cursor).ok_or_else(||anyhow!("truncated Sponge BlockData varint stream"))? as u8;cursor+=1;val|=((b&0x7f)as u32).checked_shl(shift).ok_or_else(||anyhow!("invalid Sponge varint"))?;if b&0x80==0{indices.push(val as usize);val=0;shift=0;}else{shift+=7;if shift>=35{bail!("Sponge varint exceeds 32 bits")}}}let mut world=World::new();for(i,index)in indices.into_iter().enumerate(){let s=states.get(index).and_then(Option::as_ref).ok_or_else(||anyhow!("Sponge palette index out of range"))?;if s.air(){continue}let x=(i%width)as i32;let z=((i/width)%length)as i32;let y=(i/(width*length))as i32;let(c,a)=color(s);world.insert((x,y,z),Cell{color:c,alpha:a,state:s.clone()});}if world.is_empty(){bail!("no non-air blocks")};Ok(world)}
-fn load(path:&PathBuf)->Result<World>{let f=File::open(path).with_context(||format!("opening {}",path.display()))?;let mut gz=GzDecoder::new(f);let mut bytes=Vec::new();gz.by_ref().take(MAX_NBT as u64+1).read_to_end(&mut bytes)?;if bytes.len()>MAX_NBT{bail!("schematic exceeds decompressed limit")};let root=Nbt::new(&bytes).root()?;if comp(&root)?.contains_key("Palette"){return load_sponge(&root)}let regions=comp(get(comp(&root)?,"Regions")?)?;let mut world=World::new();
- for (name,rt) in regions{let r=comp(rt)?;let p=vec3(get(r,"Position")?)?;let sz=vec3(get(r,"Size")?)?;let d=[sz[0].abs(),sz[1].abs(),sz[2].abs()];if d.iter().any(|v|*v==0){continue}let volume=(d[0] as usize).checked_mul(d[1] as usize).and_then(|v|v.checked_mul(d[2] as usize)).ok_or_else(||anyhow!("region volume overflow"))?;if volume>MAX_VOLUME{bail!("region {name} exceeds preview size limit")};let origin=[p[0]+if sz[0]<0{sz[0]+1}else{0},p[1]+if sz[1]<0{sz[1]+1}else{0},p[2]+if sz[2]<0{sz[2]+1}else{0}];
- let mut pal=Vec::new();for e in list(get(r,"BlockStatePalette")?)?{let m=comp(e)?;let n=text(get(m,"Name")?)?.to_owned();let mut props=HashMap::new();if let Some(v)=m.get("Properties"){for(k,v)in comp(v)?{props.insert(k.clone(),text(v)?.to_owned());}}pal.push(State{name:n,props});}if pal.is_empty(){bail!("empty palette")};let bs=longs(get(r,"BlockStates")?)?;let bits=(usize::BITS-(pal.len()-1).leading_zeros()).max(2) as usize;let need=(volume*bits+63)/64;if bs.len()<need{bail!("short BlockStates array")};let words:Vec<u64>=bs.iter().map(|v|*v as u64).collect();let mask=(1u64<<bits)-1;
- for i in 0..volume{let off=i*bits;let wi=off/64;let shift=off%64;let mut v=words[wi]>>shift;if shift+bits>64{v|=words.get(wi+1).copied().unwrap_or(0)<<(64-shift)}let s=pal.get((v&mask)as usize).ok_or_else(||anyhow!("palette index out of range"))?;let x=(i%d[0]as usize)as i32;let z=((i/d[0]as usize)%d[2]as usize)as i32;let y=(i/(d[0]as usize*d[2]as usize))as i32;let pos=(origin[0]+x,origin[1]+y,origin[2]+z);if s.air(){world.remove(&pos);}else{let(c,a)=color(s);world.insert(pos,Cell{color:c,alpha:a,state:s.clone()});}}
- }if world.is_empty(){bail!("no non-air blocks")};Ok(world)}
-fn shade(c:[u8;3],k:f32)->[u8;3]{[(c[0]as f32*k).clamp(0.,255.)as u8,(c[1]as f32*k).clamp(0.,255.)as u8,(c[2]as f32*k).clamp(0.,255.)as u8]}
-fn shape(out:&mut HashMap<(i32,i32,i32),Cell>,pos:(i32,i32,i32),cell:&Cell,world:&World){
- let connects=|dir:&str,delta:(i32,i32,i32)|{let explicit=cell.state.p(dir,"unknown");if explicit=="true"{return true}if explicit=="false"{return false}world.get(&(pos.0+delta.0,pos.1+delta.1,pos.2+delta.2)).map(|other|{let n=other.state.name.strip_prefix("minecraft:").unwrap_or(&other.state.name);n.ends_with("_fence")||n.ends_with("_wall")||n.ends_with("_fence_gate")||(!n.ends_with("_stairs")&&!n.ends_with("_slab")&&!n.ends_with("_pane")&&!n.ends_with("_leaves")&&!n.ends_with("_carpet")&&!n.ends_with("_door")&&!n.ends_with("_trapdoor")&&other.alpha==255)}).unwrap_or(false)};let s=&cell.state;let n=s.name.strip_prefix("minecraft:").unwrap_or(&s.name);let mut q=Vec::new();let mut pillow_q=Vec::new();let unit=MICRO/2;let mut cub=|x0,x1,y0,y1,z0,z1|{for x in x0*unit..x1*unit{for y in y0*unit..y1*unit{for z in z0*unit..z1*unit{q.push((x,y,z));}}}};
- if n.ends_with("_stairs"){cub(0,2,0,1,0,2);let facing=s.p("facing","north");let sh=s.p("shape","straight");let (rear,left)=match facing{"south"=>('z',"low"),"east"=>('x',"low"),"west"=>('x',"high"),_=>('z',"high")};let mut cells=Vec::new();for a in 0..2{for b in 0..2{let rear_half=match rear{'x'=>if rear== 'x' {if facing=="east"{a==0}else{a==1}}else{false},_=>if facing=="north"{b==1}else{b==0}};let side_half=match (facing,a,b){("north",_,_)=>if left=="low"{a==0}else{a==1},("south",_,_)=>if left=="low"{a==1}else{a==0},("east",_,_)=>if left=="low"{b==0}else{b==1},_=>if left=="low"{b==1}else{b==0}};let selected=match sh{"outer_left"=>rear_half&&side_half,"outer_right"=>rear_half&&!side_half,"inner_left"=>rear_half||(!rear_half&&side_half),"inner_right"=>rear_half||(!rear_half&&!side_half),_=>rear_half};if selected{cells.push((a,b));}}}for(a,b)in cells{cub(a,a+1,1,2,b,b+1);}if s.p("half","bottom")=="top"{q=q.into_iter().map(|(x,y,z)|(x,MICRO-1-y,z)).collect();}}
- else if n.ends_with("_bed"){cub(0,2,0,1,0,2);if s.p("part","foot")=="head"{match s.p("facing","north"){"north"=>for x in 0..4{for z in 0..2{pillow_q.push((x,1,z))}},"south"=>for x in 0..4{for z in 2..4{pillow_q.push((x,1,z))}},"east"=>for x in 2..4{for z in 0..4{pillow_q.push((x,1,z))}},_=>for x in 0..2{for z in 0..4{pillow_q.push((x,1,z))}}}}}
- else if n.ends_with("_slab")||n.ends_with("_carpet"){if s.p("type","bottom")=="top"{cub(0,2,1,2,0,2)}else{cub(0,2,0,1,0,2)}}
- else if n.ends_with("_fence")&&!n.ends_with("_fence_gate"){cub(0,1,0,2,0,1);cub(1,2,0,2,1,2);for(dir,delta)in[("north",(0,0,-1)),("south",(0,0,1)),("west",(-1,0,0)),("east",(1,0,0))]{if connects(dir,delta){match dir{"north"=>cub(0,2,0,2,0,1),"south"=>cub(0,2,0,2,1,2),"west"=>cub(0,1,0,2,0,2),_=>cub(1,2,0,2,0,2)}}}}
- else if n.ends_with("_wall"){cub(0,1,0,2,0,1);cub(1,2,0,2,1,2);for(dir,delta)in[("north",(0,0,-1)),("south",(0,0,1)),("west",(-1,0,0)),("east",(1,0,0))]{let prop=s.p(dir,"unknown");if prop!="none"&&(prop!="unknown"||connects(dir,delta)){match dir{"north"=>cub(0,2,0,2,0,1),"south"=>cub(0,2,0,2,1,2),"west"=>cub(0,1,0,2,0,2),_=>cub(1,2,0,2,0,2)}}}}
- else if n.ends_with("_pane"){
-  for x in 1..3 { for y in 0..MICRO { for z in 1..3 { q.push((x,y,z)); } } }
-  for (dir,delta) in [("north",(0,0,-1)),("south",(0,0,1)),("west",(-1,0,0)),("east",(1,0,0))] {
-   if !connects(dir,delta) { continue }
-   match dir {
-    "north" => for z in 0..2 { for x in 1..3 { for y in 0..MICRO { q.push((x,y,z)); } } },
-    "south" => for z in 2..MICRO { for x in 1..3 { for y in 0..MICRO { q.push((x,y,z)); } } },
-    "west" => for x in 0..2 { for z in 1..3 { for y in 0..MICRO { q.push((x,y,z)); } } },
-    _ => for x in 2..MICRO { for z in 1..3 { for y in 0..MICRO { q.push((x,y,z)); } } },
-   }
-  }
- }
- else if n=="ladder"||n=="chain"{if matches!(s.p("facing","north"),"east"|"west"){cub(0,2,0,2,0,1)}else{cub(0,1,0,2,0,2)}}
- else if n.ends_with("_door"){let facing=s.p("facing","north");let facing=if s.p("open","false")=="true"{match facing{"north"=>"east","east"=>"south","south"=>"west",_=>"north"}}else{facing};match facing{"north"=>cub(0,2,0,2,0,1),"south"=>cub(0,2,0,2,1,2),"west"=>cub(0,1,0,2,0,2),_=>cub(1,2,0,2,0,2)}}
- else if n.ends_with("_trapdoor"){if s.p("open","false")=="true"{match s.p("facing","north"){"south"=>cub(0,2,0,2,1,2),"west"=>cub(0,1,0,2,0,2),"east"=>cub(1,2,0,2,0,2),_=>cub(0,2,0,2,0,1)}}else if s.p("half","bottom")=="top"{cub(0,2,1,2,0,2)}else{cub(0,2,0,1,0,2)}}
- else if n.ends_with("_bed")||n.ends_with("_pressure_plate"){cub(0,2,0,1,0,2)}
- else if matches!(n,"wheat"|"carrots"|"potatoes"|"beetroots"|"nether_wart"){cub(0,2,0,2,0,1);cub(0,1,0,2,0,2)}
- else if n.contains("flower")||n.contains("poppy")||n.contains("tulip")||n=="fern"||n=="tall_grass"||n=="sugar_cane"{cub(0,2,0,2,0,1);cub(0,1,0,2,0,2)}
- else if n=="campfire"{cub(0,2,0,1,0,2);if s.p("lit","true")=="true"{cub(0,2,1,2,0,1);cub(0,1,1,2,0,2)}else{cub(0,2,0,1,0,1);cub(1,2,0,1,1,2)}}
- else if n=="lantern"||n=="soul_lantern"{cub(0,2,0,1,0,2);if s.p("hanging","false")=="true"{cub(0,1,1,2,0,1)}}else{cub(0,2,0,2,0,2)};
- let (bx,by,bz)=(pos.0*MICRO,pos.1*MICRO,pos.2*MICRO);for(x,y,z)in q{out.insert((bx+x,by+y,bz+z),cell.clone());}for(x,y,z)in pillow_q{out.insert((bx+x,by+y,bz+z),Cell{color:[225,218,195],alpha:cell.alpha,state:cell.state.clone()});}}
-type FaceTextures=[Option<Arc<RgbaImage>>;6];static TEXTURES:OnceLock<HashMap<String,FaceTextures>>=OnceLock::new();
-#[derive(Clone)]struct ModelFace{verts:[(f32,f32,f32);4],uv:[(f32,f32);4],normal:(i32,i32,i32),texture:Option<Arc<RgbaImage>>}
-static MODEL_GEOMETRY:OnceLock<HashMap<(i32,i32,i32),Vec<ModelFace>>>=OnceLock::new();
-fn collect_model_data(id:&str,dir:&PathBuf,depth:u8,textures:&mut HashMap<String,String>)->Vec<serde_json::Value>{
- if depth>12{return Vec::new()}let path=dir.join(format!("{id}.json"));let Ok(bytes)=fs::read(path)else{return Vec::new()};let Ok(json)=serde_json::from_slice::<serde_json::Value>(&bytes)else{return Vec::new()};
- let inherited=if let Some(parent)=json.get("parent").and_then(|v|v.as_str()){let parent=parent.strip_prefix("minecraft:block/").unwrap_or(parent).strip_prefix("block/").unwrap_or(parent.strip_prefix("minecraft:block/").unwrap_or(parent));collect_model_data(parent,dir,depth+1,textures)}else{Vec::new()};
- if let Some(map)=json.get("textures").and_then(|v|v.as_object()){for(k,v)in map{if let Some(s)=v.as_str(){textures.insert(k.clone(),s.to_owned());}else if let Some(s)=v.get("sprite").and_then(|s|s.as_str()){textures.insert(k.clone(),s.to_owned());}}}
- json.get("elements").and_then(|v|v.as_array()).cloned().unwrap_or(inherited)
-}
-fn build_model_faces(id:&str,models:&PathBuf,texdir:&PathBuf)->Vec<ModelFace>{let mut refs=HashMap::new();let elements=collect_model_data(id,models,0,&mut refs);let mut out=Vec::new();for el in elements{let Some(from)=el.get("from").and_then(|v|v.as_array())else{continue};let Some(to)=el.get("to").and_then(|v|v.as_array())else{continue};if from.len()!=3||to.len()!=3{continue}let f=[from[0].as_f64().unwrap_or(0.)as f32/16.,from[1].as_f64().unwrap_or(0.)as f32/16.,from[2].as_f64().unwrap_or(0.)as f32/16.];let t=[to[0].as_f64().unwrap_or(16.)as f32/16.,to[1].as_f64().unwrap_or(16.)as f32/16.,to[2].as_f64().unwrap_or(16.)as f32/16.];let Some(faces)=el.get("faces").and_then(|v|v.as_object())else{continue};for(dir,face)in faces{let norm=match dir.as_str(){"east"=>(1,0,0),"west"=>(-1,0,0),"up"=>(0,1,0),"down"=>(0,-1,0),"south"=>(0,0,1),_ =>(0,0,-1)};let v=match dir.as_str(){"east"=>[(t[0],f[1],t[2]),(t[0],f[1],f[2]),(t[0],t[1],f[2]),(t[0],t[1],t[2])],"west"=>[(f[0],f[1],f[2]),(f[0],f[1],t[2]),(f[0],t[1],t[2]),(f[0],t[1],f[2])],"up"=>[(f[0],t[1],t[2]),(f[0],t[1],f[2]),(t[0],t[1],f[2]),(t[0],t[1],t[2])],"down"=>[(f[0],f[1],f[2]),(f[0],f[1],t[2]),(t[0],f[1],t[2]),(t[0],f[1],f[2])],"south"=>[(t[0],f[1],t[2]),(f[0],f[1],t[2]),(f[0],t[1],t[2]),(t[0],t[1],t[2])],_=>[(f[0],f[1],f[2]),(t[0],f[1],f[2]),(t[0],t[1],f[2]),(f[0],t[1],f[2])]};let texref=face.get("texture").and_then(|v|v.as_str()).unwrap_or("");let texture=resolve_texture(&[texref.trim_start_matches('#')],&refs).and_then(|name|image::open(texdir.join(format!("{name}.png"))).ok()).map(|im|Arc::new(im.to_rgba8()));let uvrect=face.get("uv").and_then(|v|v.as_array()).filter(|a|a.len()==4).map(|a|[a[0].as_f64().unwrap_or(0.)as f32/16.,a[1].as_f64().unwrap_or(0.)as f32/16.,a[2].as_f64().unwrap_or(16.)as f32/16.,a[3].as_f64().unwrap_or(16.)as f32/16.]).unwrap_or([0.,0.,1.,1.]);let uv=[(uvrect[0],uvrect[3]),(uvrect[2],uvrect[3]),(uvrect[2],uvrect[1]),(uvrect[0],uvrect[1])];out.push(ModelFace{verts:v,uv,normal:norm,texture});}}out}
-fn state_condition(v:&serde_json::Value,state:&State)->bool{if let Some(o)=v.as_object(){o.iter().all(|(k,val)|{if k=="OR"{return val.as_array().map(|a|a.iter().any(|x|state_condition(x,state))).unwrap_or(false)}if k=="AND"{return val.as_array().map(|a|a.iter().all(|x|state_condition(x,state))).unwrap_or(false)}let actual=state.props.get(k).map(String::as_str).unwrap_or("");val.as_str().map(|s|s.split('|').any(|x|x==actual)).or_else(||val.as_array().map(|a|a.iter().any(|x|x.as_str()==Some(actual)))).unwrap_or(false)})}else{true}}
-fn model_ids_for_state(state:&State,blockstates:&PathBuf)->Vec<(String,i32,i32)>{let short=state.name.strip_prefix("minecraft:").unwrap_or(&state.name);let Ok(data)=fs::read(blockstates.join(format!("{short}.json")))else{return vec![(if short=="chain"{"iron_chain".into()}else{short.into()},0,0)]};let Ok(json)=serde_json::from_slice::<serde_json::Value>(&data)else{return vec![(short.into(),0,0)]};if let Some(vars)=json.get("variants").and_then(|v|v.as_object()){let mut candidates:Vec<(usize,&serde_json::Value)>=vars.iter().filter_map(|(key,val)|{let cond:Vec<_>=key.split(',').filter_map(|p|p.split_once('=')).collect();cond.iter().all(|(k,v)|state.props.get(*k).map(String::as_str)==Some(*v)).then_some((cond.len(),val))}).collect();candidates.sort_by_key(|(n,_)|*n);if let Some((_,v))=candidates.pop(){let arr:Vec<&serde_json::Value>=v.as_array().map(|a|a.iter().collect()).unwrap_or_else(||vec![v]);return arr.into_iter().filter_map(|x|x.get("model").and_then(|m|m.as_str()).map(|id|(id.strip_prefix("minecraft:block/").unwrap_or(id).to_owned(),x.get("x").and_then(|v|v.as_i64()).unwrap_or(0) as i32,x.get("y").and_then(|v|v.as_i64()).unwrap_or(0) as i32))).collect()}return vec![]}let mut ids=Vec::new();if let Some(parts)=json.get("multipart").and_then(|v|v.as_array()){for part in parts{if part.get("when").map(|c|state_condition(c,state)).unwrap_or(true){let apply=part.get("apply").unwrap_or(part);let arr:Vec<&serde_json::Value>=apply.as_array().map(|a|a.iter().collect()).unwrap_or_else(||vec![apply]);for item in arr{if let Some(id)=item.get("model").and_then(|m|m.as_str()){ids.push((id.strip_prefix("minecraft:block/").unwrap_or(id).to_owned(),item.get("x").and_then(|v|v.as_i64()).unwrap_or(0) as i32,item.get("y").and_then(|v|v.as_i64()).unwrap_or(0) as i32))}}}}}if ids.is_empty(){vec![(short.into(),0,0)]}else{ids}}
-fn connected_neighbor(a:&State,b:&State,dir:&str)->bool{let an=a.name.strip_prefix("minecraft:").unwrap_or(&a.name);let bn=b.name.strip_prefix("minecraft:").unwrap_or(&b.name);let pane=an.ends_with("_pane");let fence=an.ends_with("_fence")&&!an.ends_with("_fence_gate");if pane{bn.ends_with("_pane")||bn.ends_with("_glass")||matches!(bn,"glass"|"tinted_glass")||(!bn.contains("fence")&&!bn.contains("wall")&&!bn.ends_with("_door")&&!bn.ends_with("_trapdoor")&&!bn.ends_with("_leaves")&&!bn.ends_with("_stairs")&&!bn.ends_with("_slab")&&!bn.ends_with("_carpet")&&!bn.ends_with("_flower")&&!bn.ends_with("_grass")&&!bn.ends_with("_torch")&&!bn.ends_with("_sign")&&!bn.ends_with("_button")&&!bn.ends_with("_pressure_plate")&&!bn.ends_with("_pane")&&!bn.ends_with("_glass")&&bn!="air")}else if fence{bn.ends_with("_fence")||bn.ends_with("_wall")||bn.ends_with("_fence_gate")&&{let f=b.p("facing","");(dir=="north"||dir=="south")&&matches!(f,"north"|"south")||(dir=="east"||dir=="west")&&matches!(f,"east"|"west")}||(!bn.contains("fence")&&!bn.contains("wall")&&!bn.ends_with("_pane")&&!bn.ends_with("_door")&&!bn.ends_with("_trapdoor")&&!bn.ends_with("_leaves")&&!bn.ends_with("_stairs")&&!bn.ends_with("_slab")&&!bn.ends_with("_carpet")&&!bn.ends_with("_flower")&&!bn.ends_with("_grass")&&!bn.ends_with("_torch")&&!bn.ends_with("_sign")&&!bn.ends_with("_button")&&!bn.ends_with("_pressure_plate")&&bn!="air")}else{false}}
-fn load_model_geometry(path:&PathBuf,world:&World)->Result<HashMap<(i32,i32,i32),Vec<ModelFace>>>{let mc=if path.join("assets/minecraft").is_dir(){path.join("assets/minecraft")}else if path.join("minecraft").is_dir(){path.join("minecraft")}else{path.clone()};let models=mc.join("models/block");let texdir=mc.join("textures/block");let states=mc.join("blockstates");let mut map=HashMap::new();for (&cpos,c) in world{if map.contains_key(&cpos){continue}let mut effective=c.state.clone();let n=c.state.name.strip_prefix("minecraft:").unwrap_or(&c.state.name);if n.ends_with("_pane")||n.ends_with("_fence"){for(dir,delta)in [("north",(0,0,-1)),("south",(0,0,1)),("west",(-1,0,0)),("east",(1,0,0))]{let neighbor=world.get(&(cpos.0+delta.0,cpos.1+delta.1,cpos.2+delta.2));effective.props.insert(dir.to_owned(),neighbor.map(|v|connected_neighbor(&c.state,&v.state,dir)).unwrap_or(false).to_string());}}let faces=model_ids_for_state(&effective,&states).iter().flat_map(|(id,rx,ry)|build_model_faces(id,&models,&texdir).into_iter().map(|mut face|{if n.ends_with("_pane")||n.ends_with("_fence")||n.ends_with("_stairs")||n.ends_with("_door")||n.ends_with("_bed"){for _ in 0..((*ry/90).rem_euclid(4)){for v in &mut face.verts{let x=v.0-0.5;let z=v.2-0.5;v.0=0.5-z;v.2=0.5+x;}let (nx,ny,nz)=face.normal;face.normal=(-nz,ny,nx);}for _ in 0..((*rx/90).rem_euclid(4)){for v in &mut face.verts{let y=v.1-0.5;let z=v.2-0.5;v.1=0.5-z;v.2=0.5+y;}let (nx,ny,nz)=face.normal;face.normal=(nx,-nz,ny);}}face})).collect();map.insert(cpos,faces);}Ok(map)}
-fn state_key(s:&State)->String{let mut p:Vec<_>=s.props.iter().collect();p.sort_by_key(|(k,_)|*k);format!("{}[{}]",s.name,p.iter().map(|(k,v)|format!("{k}={v}")).collect::<Vec<_>>().join(","))}
-fn model_for_state(state:&State,blockstates:&PathBuf)->Option<String>{let short=state.name.strip_prefix("minecraft:").unwrap_or(&state.name);let path=blockstates.join(format!("{short}.json"));let data=fs::read(path).ok()?;let json:serde_json::Value=serde_json::from_slice(&data).ok()?;if let Some(variants)=json.get("variants").and_then(|v|v.as_object()){let mut matches=Vec::new();for(key,value)in variants{let conditions:Vec<_>=key.split(',').filter_map(|pair|pair.split_once('=')).collect();if conditions.iter().all(|(k,v)|state.props.get(*k).map(String::as_str)==Some(*v)){let count=conditions.len();let selected=value.as_array().and_then(|a|a.first()).unwrap_or(value);if let Some(id)=selected.get("model").and_then(|v|v.as_str()){matches.push((count,id.to_owned()));}}}matches.sort_by_key(|(n,_)|*n);return matches.pop().map(|(_,id)|id.strip_prefix("minecraft:block/").unwrap_or(&id).to_owned())}if let Some(parts)=json.get("multipart").and_then(|v|v.as_array()){for part in parts{let applies=part.get("when").and_then(|v|v.as_object()).map(|conds|conds.iter().all(|(k,v)|{let actual=state.props.get(k).map(String::as_str).unwrap_or("");v.as_str().map(|s|s.split('|').any(|x|x==actual)).unwrap_or(false)})).unwrap_or(true);if applies{let apply=part.get("apply").unwrap_or(part);let selected=apply.as_array().and_then(|a|a.first()).unwrap_or(apply);if let Some(id)=selected.get("model").and_then(|v|v.as_str()){return Some(id.strip_prefix("minecraft:block/").unwrap_or(id).to_owned())}}}}None}
-fn model_textures(id:&str,dir:&PathBuf,out:&mut HashMap<String,String>,depth:u8){if depth>12{return}let path=dir.join(format!("{id}.json"));let Ok(bytes)=fs::read(path)else{return};let Ok(json)=serde_json::from_slice::<serde_json::Value>(&bytes)else{return};if let Some(parent)=json.get("parent").and_then(|v|v.as_str()){let parent=parent.strip_prefix("minecraft:block/").unwrap_or(parent).strip_prefix("block/").unwrap_or(parent.strip_prefix("minecraft:block/").unwrap_or(parent));model_textures(parent,dir,out,depth+1)}if let Some(map)=json.get("textures").and_then(|v|v.as_object()){for(k,v)in map{if let Some(s)=v.as_str(){out.insert(k.clone(),s.to_owned());}else if let Some(s)=v.get("sprite").and_then(|s|s.as_str()){out.insert(k.clone(),s.to_owned());}}}}
-fn resolve_texture(keys:&[&str],refs:&HashMap<String,String>)->Option<String>{for key in keys{let Some(raw)=refs.get(*key)else{continue};let mut value=raw.as_str();for _ in 0..12{if let Some(next)=value.strip_prefix('#'){if let Some(v)=refs.get(next){value=v;}else{break}}else{break}}if value.starts_with('#'){continue}let value=value.strip_prefix("minecraft:block/").unwrap_or(value);let value=value.strip_prefix("block/").unwrap_or(value);return Some(value.to_owned())}None}
-fn load_textures(path:&PathBuf,world:&World)->Result<HashMap<String,FaceTextures>>{let mc=if path.join("assets/minecraft").is_dir(){path.join("assets/minecraft")}else if path.join("minecraft").is_dir(){path.join("minecraft")}else{path.clone()};let models=mc.join("models/block");let texdir=mc.join("textures/block");let blockstates=mc.join("blockstates");if !models.is_dir()||!texdir.is_dir(){bail!("assets path must contain assets/minecraft/models/block and textures/block")};let mut result=HashMap::new();for c in world.values(){let key=state_key(&c.state);if result.contains_key(&key){continue}let short=c.state.name.strip_prefix("minecraft:").unwrap_or(&c.state.name);let fallback_tex=if short=="chain"{"iron_chain".to_owned()}else if short=="glass_pane"{"glass".to_owned()}else if let Some(base)=short.strip_suffix("_carpet"){format!("{base}_wool")}else if let Some(base)=short.strip_suffix("_wall"){format!("{base}s")}else{short.to_owned()};let model=model_for_state(&c.state,&blockstates).unwrap_or_else(||if short=="chain"{"iron_chain".to_owned()}else{short.to_owned()});let mut refs=HashMap::new();model_textures(&model,&models,&mut refs,0);match short{"glass_pane"=>{refs.insert("pane".into(),"minecraft:block/glass".into());refs.insert("edge".into(),"minecraft:block/glass_pane_top".into());},"gray_carpet"=>{refs.insert("wool".into(),"minecraft:block/gray_wool".into());},"chain"=>{refs.insert("all".into(),"minecraft:block/iron_chain".into());},_=>{}}let resolve=|keys:&[&str]|resolve_texture(keys,&refs);let side=if short.ends_with("_door"){let part=if c.state.p("half","lower")=="upper"{"top"}else{"bottom"};resolve(&[part,"side","all","texture"])}else{resolve(&["side","all","texture","lit_log","log","lantern","crop","cross","plant","particle","pane","edge","wall","wool","end","top","bottom","fire"])}.or_else(||Some(fallback_tex.clone()));let top=resolve(&["top","end","fire","particle","edge","pane","wall","wool","all","side","lit_log","lantern","crop","cross","plant","texture","bottom"]).or_else(||side.clone());let bottom=resolve(&["bottom","end","all","side","lit_log","lantern","crop","cross","plant","particle","texture"]).or_else(||side.clone());let names=[side.clone(),side.clone(),top,bottom,side.clone(),side.clone()];let mut faces:FaceTextures=std::array::from_fn(|_|None);for i in 0..6{if let Some(name)=&names[i]{let file=texdir.join(format!("{name}.png"));if let Ok(img)=image::open(file){faces[i]=Some(Arc::new(img.to_rgba8()));}}}result.insert(key,faces);}Ok(result)}
-fn init_textures(path:&PathBuf,world:&World)->Result<()>{let set=load_textures(path,world)?;let geometry=load_model_geometry(path,world)?;MODEL_GEOMETRY.set(geometry).map_err(|_|anyhow!("model geometry cache was already initialized"))?;let mut missing=std::collections::BTreeSet::new();for c in world.values(){if set.get(&state_key(&c.state)).map(|f|f.iter().all(Option::is_none)).unwrap_or(true){missing.insert(c.state.name.clone());}}if !missing.is_empty(){eprintln!("mcview: no model texture mapping for: {}",missing.into_iter().collect::<Vec<_>>().join(", "));}TEXTURES.set(set).map_err(|_|anyhow!("texture cache was already initialized"))}
-#[derive(Clone,Copy)]struct View{name:&'static str,yaw:f32,elev:f32}
-const V:[View;6]=[View{name:"front",yaw:0.,elev:0.1},View{name:"front_left",yaw:-0.68,elev:0.55},View{name:"front_right",yaw:0.68,elev:0.55},View{name:"rear",yaw:std::f32::consts::PI,elev:0.18},View{name:"left",yaw:-std::f32::consts::FRAC_PI_2,elev:0.2},View{name:"right",yaw:std::f32::consts::FRAC_PI_2,elev:0.2}];
-#[derive(Clone)]struct Face{p:[(f32,f32);4],d:[f32;4],uv:[(f32,f32);4],texture:Option<Arc<RgbaImage>>,avg:f32,c:[u8;3],a:u8}
-fn face_uv(origin:(i32,i32,i32),point:(i32,i32,i32),normal:(i32,i32,i32))->(f32,f32){let f=|n:i32,o:i32|(n-o)as f32/MICRO as f32;if normal.0!=0{(f(point.2,origin.2),1.-f(point.1,origin.1))}else if normal.1!=0{(f(point.0,origin.0),f(point.2,origin.2))}else{(f(point.0,origin.0),1.-f(point.1,origin.1))}}
-fn project(x:f32,y:f32,z:f32,yaw:f32,elev:f32)->(f32,f32,f32){let(cy,sy,ce,se)=(yaw.cos(),yaw.sin(),elev.cos(),elev.sin());let u=x*cy-z*sy;let d=x*sy+z*cy;(u,-(y*ce+d*se),d*ce-y*se)}
-fn render(world:&World,v:View,w:u32,h:u32)->RgbaImage{let aa=2;let high=render_raw(world,v,w*aa,h*aa);imageops::resize(&high,w,h,imageops::FilterType::Lanczos3)}
-fn render_raw(world:&World,v:View,w:u32,h:u32)->RgbaImage{let mut vox=HashMap::new();for(&p,c)in world{if MODEL_GEOMETRY.get().and_then(|m|m.get(&p)).map(|f|!f.is_empty()).unwrap_or(false){continue}shape(&mut vox,p,c,world)}if vox.is_empty(){return RgbaImage::new(w,h)}let(cy,sy,ce,se)=(v.yaw.cos(),v.yaw.sin(),v.elev.cos(),v.elev.sin());
- let fs:[(i32,i32,i32,[(i32,i32,i32);4],f32);6]=[(1,0,0,[(1,0,0),(1,1,0),(1,1,1),(1,0,1)],0.82),(-1,0,0,[(0,0,1),(0,1,1),(0,1,0),(0,0,0)],0.68),(0,1,0,[(0,1,0),(0,1,1),(1,1,1),(1,1,0)],1.12),(0,-1,0,[(0,0,1),(0,0,0),(1,0,0),(1,0,1)],0.5),(0,0,1,[(1,0,1),(1,1,1),(0,1,1),(0,0,1)],0.76),(0,0,-1,[(0,0,0),(0,1,0),(1,1,0),(1,0,0)],0.92)];let cam=(-sy*ce,se,-cy*ce);let mut faces=Vec::new();
- if let Some(meshes)=MODEL_GEOMETRY.get(){for(&(bx,by,bz),cell)in world{if let Some(mesh)=meshes.get(&(bx,by,bz)){for face in mesh{let(dx,dy,dz)=face.normal;if dx as f32*cam.0+dy as f32*cam.1+dz as f32*cam.2<=0.001{continue}let mut p=[(0.,0.);4];let mut d=[0.;4];for i in 0..4{let(vx,vy,vz)=face.verts[i];let pp=project(bx as f32+vx,by as f32+vy,bz as f32+vz,v.yaw,v.elev);p[i]=(pp.0,pp.1);d[i]=pp.2;}let k=match face.normal{(1,0,0)=>0.82,(-1,0,0)=>0.68,(0,1,0)=>1.12,(0,-1,0)=>0.5,(0,0,1)=>0.76,_=>0.92};let texture=face.texture.clone();let tint=if texture.is_some(){shade([255;3],k)}else{shade(cell.color,k)};faces.push(Face{p,d,uv:face.uv,texture,avg:d.iter().sum::<f32>()/4.,c:tint,a:cell.alpha});}}}}
- for(&(x,y,z),c)in&vox{for(fi,(dx,dy,dz,verts,k))in fs.into_iter().enumerate(){if dx as f32*cam.0+dy as f32*cam.1+dz as f32*cam.2<=0.001{continue}if vox.get(&(x+dx,y+dy,z+dz)).map(|n|n.alpha==255).unwrap_or(false){continue}let(mut p,mut d,mut uv,mut avg)=([(0.,0.);4],[0.;4],[(0.,0.);4],0.);for(i,(vx,vy,vz))in verts.iter().enumerate(){let gx=x+vx;let gy=y+vy;let gz=z+vz;let pp=project(gx as f32/MICRO as f32,gy as f32/MICRO as f32,gz as f32/MICRO as f32,v.yaw,v.elev);p[i]=(pp.0,pp.1);d[i]=pp.2;let origin=(x.div_euclid(MICRO)*MICRO,y.div_euclid(MICRO)*MICRO,z.div_euclid(MICRO)*MICRO);uv[i]=face_uv(origin,(gx,gy,gz),(dx,dy,dz));avg+=pp.2/4.;}let mut texture=TEXTURES.get().and_then(|m|m.get(&state_key(&c.state))).and_then(|arr|arr[fi].clone());if c.state.name.ends_with(":campfire")&&c.state.p("lit","true")=="true"&&y.rem_euclid(MICRO)>=MICRO/2{texture=TEXTURES.get().and_then(|m|m.get(&state_key(&c.state))).and_then(|arr|arr[2].clone());}let tint=if texture.is_some(){let base=if c.state.name=="minecraft:water"{c.color}else{[255;3]};shade(base,k)}else{shade(c.color,k)};faces.push(Face{p,d,uv,texture,avg,c:tint,a:c.alpha});}}
- // Render opaque geometry first to establish the depth buffer, then transparent surfaces
- // from back to front so glass is composited over visible geometry without revealing occluded faces.
- faces.sort_by(|a,b|b.a.cmp(&a.a).then_with(||b.avg.total_cmp(&a.avg)));let mut bounds=[f32::INFINITY,f32::INFINITY,f32::NEG_INFINITY,f32::NEG_INFINITY];for f in&faces{for(x,y)in f.p{bounds[0]=bounds[0].min(x);bounds[1]=bounds[1].min(y);bounds[2]=bounds[2].max(x);bounds[3]=bounds[3].max(y)}}let m=28.;let scale=((w as f32-2.*m)/(bounds[2]-bounds[0]).max(1.)).min((h as f32-2.*m)/(bounds[3]-bounds[1]).max(1.));let ox=(w as f32-(bounds[2]-bounds[0])*scale)/2.-bounds[0]*scale;let oy=(h as f32-(bounds[3]-bounds[1])*scale)/2.-bounds[1]*scale;let mut img=RgbaImage::from_pixel(w,h,Rgba([18,22,29,255]));let mut zb=vec![f32::INFINITY;(w*h)as usize];
- for f in faces{let p=f.p.map(|(x,y)|(x*scale+ox,y*scale+oy));quad(&mut img,&mut zb,p,f.d,f.uv,f.texture.as_deref(),Rgba([f.c[0],f.c[1],f.c[2],f.a]));}img}
-fn quad(img:&mut RgbaImage,zb:&mut[f32],p:[(f32,f32);4],d:[f32;4],uv:[(f32,f32);4],texture:Option<&RgbaImage>,color:Rgba<u8>){tri(img,zb,[p[0],p[1],p[2]],[d[0],d[1],d[2]],[uv[0],uv[1],uv[2]],texture,color);tri(img,zb,[p[0],p[2],p[3]],[d[0],d[2],d[3]],[uv[0],uv[2],uv[3]],texture,color)}
-fn tri(img:&mut RgbaImage,zb:&mut[f32],p:[(f32,f32);3],d:[f32;3],uv:[(f32,f32);3],texture:Option<&RgbaImage>,color:Rgba<u8>){let minx=p.iter().map(|a|a.0).fold(f32::INFINITY,f32::min).floor()as i32;let maxx=p.iter().map(|a|a.0).fold(f32::NEG_INFINITY,f32::max).ceil()as i32;let miny=p.iter().map(|a|a.1).fold(f32::INFINITY,f32::min).floor()as i32;let maxy=p.iter().map(|a|a.1).fold(f32::NEG_INFINITY,f32::max).ceil()as i32;let(x0,y0)=p[0];let(x1,y1)=p[1];let(x2,y2)=p[2];let den=(y1-y2)*(x0-x2)+(x2-x1)*(y0-y2);if den.abs()<1e-6{return}for y in miny.max(0)..=maxy.min(img.height()as i32-1){for x in minx.max(0)..=maxx.min(img.width()as i32-1){let(px,py)=(x as f32+0.5,y as f32+0.5);let a=((y1-y2)*(px-x2)+(x2-x1)*(py-y2))/den;let b=((y2-y0)*(px-x2)+(x0-x2)*(py-y2))/den;let c=1.-a-b;if a>=-0.001&&b>=-0.001&&c>=-0.001{let dep=a*d[0]+b*d[1]+c*d[2];let idx=(y as u32*img.width()+x as u32)as usize;if dep<=zb[idx]+1e-4{let sample=if let Some(tex)=texture{let u=(a*uv[0].0+b*uv[1].0+c*uv[2].0).clamp(0.,0.99999);let v=(a*uv[0].1+b*uv[1].1+c*uv[2].1).clamp(0.,0.99999);let t=tex.get_pixel((u*tex.width()as f32)as u32,(v*tex.height()as f32)as u32);Rgba([(t[0]as u16*color[0]as u16/255)as u8,(t[1]as u16*color[1]as u16/255)as u8,(t[2]as u16*color[2]as u16/255)as u8,(t[3]as u16*color[3]as u16/255)as u8])}else{color};blend(img,x,y,sample);if sample[3]==255{zb[idx]=dep}}}}}}
-fn blend(img:&mut RgbaImage,x:i32,y:i32,c:Rgba<u8>){if x<0||y<0||x>=img.width()as i32||y>=img.height()as i32{return}let p=img.get_pixel_mut(x as u32,y as u32);let a=c[3]as u32;for i in 0..3{p[i]=((c[i]as u32*a+p[i]as u32*(255-a))/255)as u8}p[3]=255}
-fn top(world:&World,w:u32,h:u32)->RgbaImage{let mut t=HashMap::new();for(&(x,y,z),c)in world{let e=t.entry((x,z)).or_insert((i32::MIN,c.color,c.alpha));if y>=e.0{*e=(y,c.color,c.alpha)}}let minx=t.keys().map(|p|p.0).min().unwrap_or(0);let maxx=t.keys().map(|p|p.0).max().unwrap_or(1);let minz=t.keys().map(|p|p.1).min().unwrap_or(0);let maxz=t.keys().map(|p|p.1).max().unwrap_or(1);let sx=(w as f32-32.)/(maxx-minx+1)as f32;let sy=(h as f32-32.)/(maxz-minz+1)as f32;let scale=sx.min(sy).max(1.);let ox=(w as f32-(maxx-minx+1)as f32*scale)/2.;let oy=(h as f32-(maxz-minz+1)as f32*scale)/2.;let mut im=RgbaImage::from_pixel(w,h,Rgba([18,22,29,255]));for((x,z),(_,c,a))in t{for yy in(oy+(z-minz)as f32*scale).floor()as i32..(oy+(z-minz+1)as f32*scale).ceil()as i32{for xx in(ox+(x-minx)as f32*scale).floor()as i32..(ox+(x-minx+1)as f32*scale).ceil()as i32{blend(&mut im,xx,yy,Rgba([c[0],c[1],c[2],a]))}}}im}
-fn upper_cutaway_world(world:&World)->World{let miny=world.keys().map(|p|p.1).min().unwrap_or(0);let maxy=world.keys().map(|p|p.1).max().unwrap_or(miny);let cut=miny+(maxy-miny)*2/3;world.iter().filter(|((_,y,_),_)|*y<cut).map(|(p,c)|(*p,c.clone())).collect()}
-#[derive(serde::Serialize)]struct SceneBlock<'a>{position:[i32;3],name:&'a str,properties:&'a HashMap<String,String>,color:[u8;3],group_candidates:Vec<&'static str>}
-#[derive(serde::Serialize)]struct Diagnostic{kind:&'static str,confidence:&'static str,position:[i32;3],message:String}
-#[derive(serde::Serialize)]struct Scene<'a>{schema_version:u32,source:&'a str,bounds:Bounds,views:Vec<&'static str>,blocks:Vec<SceneBlock<'a>>,diagnostics:Vec<Diagnostic>,group_notes:Vec<&'static str>}
-#[derive(serde::Serialize)]struct Bounds{min:[i32;3],max:[i32;3],block_count:usize}
-fn diagnostics(world:&World,min:[i32;3],max:[i32;3])->Vec<Diagnostic>{let mut out=Vec::new();let mut voids=std::collections::HashSet::new();for(&(x,y,z),c)in world{let n=c.state.name.strip_prefix("minecraft:").unwrap_or(&c.state.name);let gravity=n=="sand"||n=="red_sand"||n=="gravel"||n.ends_with("_concrete_powder")||n=="anvil"||n=="chipped_anvil"||n=="damaged_anvil";if gravity&&!world.contains_key(&(x,y-1,z))&&out.len()<250{out.push(Diagnostic{kind:"unsupported_gravity_block",confidence:"medium",position:[x,y,z],message:format!("{n} has no block directly beneath it; verify intended support")});}let decorative=n.contains("flower")||n.contains("grass")||n.contains("torch")||n.contains("button")||n.contains("lever")||n.contains("vine")||n.contains("sapling")||n.contains("sign");if !decorative&&c.alpha==255{let neighbors=[(1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1)];if neighbors.iter().all(|(dx,dy,dz)|!world.contains_key(&(x+dx,y+dy,z+dz)))&&out.len()<250{out.push(Diagnostic{kind:"isolated_block_candidate",confidence:"low",position:[x,y,z],message:format!("{n} has no face-adjacent blocks; it may be intentional decoration or a detached block")});}}
- for p in [(x+1,y,z),(x-1,y,z),(x,y,z+1),(x,y,z-1)]{if world.contains_key(&p)||!voids.insert(p)||p.1<=min[1]||p.1>=max[1]||out.len()+voids.len()>500{continue}let [vx,vy,vz]=[p.0,p.1,p.2];let (boundary,sides)=if vx==min[0]||vx==max[0]{(true,[(vx,vy-1,vz),(vx,vy+1,vz),(vx,vy,vz-1),(vx,vy,vz+1)])}else if vz==min[2]||vz==max[2]{(true,[(vx,vy-1,vz),(vx,vy+1,vz),(vx-1,vy,vz),(vx+1,vy,vz)])}else{(false,[(vx,vy,vz);4])};if boundary&&sides.iter().all(|q|world.contains_key(q))&&out.len()<250{out.push(Diagnostic{kind:"facade_opening_candidate",confidence:"low",position:[vx,vy,vz],message:"small framed opening in the schematic boundary; could be a deliberate window or doorway".into()});}}
- }out}
-fn scene_json(world:&World,source:&str)->Result<String>{let min=[0,1,2].map(|i|world.keys().map(|p|[p.0,p.1,p.2][i]).min().unwrap_or(0));let max=[0,1,2].map(|i|world.keys().map(|p|[p.0,p.1,p.2][i]).max().unwrap_or(0));let mut blocks=Vec::with_capacity(world.len());for(&(x,y,z),c)in world{let n=c.state.name.strip_prefix("minecraft:").unwrap_or(&c.state.name);let mut groups=Vec::new();if y>=min[1]+(max[1]-min[1])*2/3&&(n.ends_with("_stairs")||n.ends_with("_slab")||n.contains("roof")){groups.push("roof_candidate");}if y<=min[1]+(max[1]-min[1])/5&&(n.contains("planks")||n.contains("stone")||n.contains("log")||n.contains("dirt")){groups.push("floor_candidate");}let boundary=x==min[0]||x==max[0]||z==min[2]||z==max[2];if boundary&&y>min[1]+(max[1]-min[1])/5&&y<max[1]&&(n.contains("planks")||n.contains("stone")||n.contains("log")||n.ends_with("_glass")||n.ends_with("_pane")){groups.push("wall_candidate");}blocks.push(SceneBlock{position:[x,y,z],name:&c.state.name,properties:&c.state.props,color:c.color,group_candidates:groups});}blocks.sort_by_key(|b|b.position);let scene=Scene{schema_version:1,source,bounds:Bounds{min,max,block_count:world.len()},views:V.iter().map(|v|v.name).chain(std::iter::once("top")).collect(),blocks,diagnostics:diagnostics(world,min,max),group_notes:vec!["Diagnostics are heuristic review prompts, not proof of defects.","Candidates are heuristic labels only; they do not modify or hide blocks.","Boundary-based wall detection can miss inset walls and label exposed boundary structures.","Roof/floor suggestions use height and block-name hints; review before using them."]};Ok(serde_json::to_string_pretty(&scene)?)}
-fn contact(imgs:&[(String,RgbaImage)])->RgbaImage{let(tw,th,cols)=(640,480,3u32);let rows=(imgs.len()as u32+cols-1)/cols;let mut s=RgbaImage::from_pixel(tw*cols,th*rows,Rgba([13,16,22,255]));for(i,(_,im))in imgs.iter().enumerate(){let t=imageops::resize(im,tw-16,th-16,imageops::FilterType::Triangle);imageops::overlay(&mut s,&t,((i as u32%cols)*tw+8)as i64,((i as u32/cols)*th+8)as i64)}s}
-fn main()->Result<()>{
- let a:Vec<String>=env::args().skip(1).collect();
- if a.is_empty()||a.iter().any(|x|x=="--help"||x=="-h") { println!("mcview <build.litematic|build.schem> [output-dir] [--textures ASSETS_DIR] [--hide-candidate roof_candidate|wall_candidate|floor_candidate] [--hide-block NAME] [--hide-region x1,y1,z1:x2,y2,z2]\nWrites standard preview views, scene.json, and selection_cutaway.png when hide options are supplied."); return Ok(()) }
- let input=PathBuf::from(&a[0]);let mut out=PathBuf::from("mcview-out");let mut i=1;
- if i<a.len()&&!a[i].starts_with("--"){out=PathBuf::from(&a[i]);i+=1;}
- let(mut candidates,mut names,mut regions,mut texture_path)=(Vec::<String>::new(),Vec::<String>::new(),Vec::<([i32;3],[i32;3])>::new(),None::<PathBuf>);
- while i<a.len(){let flag=&a[i];i+=1;if i>=a.len(){bail!("missing value for {flag}")}let val=&a[i];i+=1;match flag.as_str(){"--textures"=>texture_path=Some(PathBuf::from(val)),"--hide-candidate"=>{if !["roof_candidate","wall_candidate","floor_candidate"].contains(&val.as_str()){bail!("unknown candidate group {val}")}candidates.push(val.clone())},"--hide-block"=>names.push(val.strip_prefix("minecraft:").unwrap_or(val).to_owned()),"--hide-region"=>{let mut halves=val.split(':');let parse=|s:&str|->Result<[i32;3]>{let v:Vec<i32>=s.split(',').map(str::parse).collect::<std::result::Result<_,_>>()?;if v.len()!=3{bail!("region endpoint needs x,y,z")}Ok([v[0],v[1],v[2]])};let lo=parse(halves.next().unwrap_or(""))?;let hi=parse(halves.next().ok_or_else(||anyhow!("region needs min:max"))?)?;if halves.next().is_some(){bail!("region format is x1,y1,z1:x2,y2,z2")}regions.push((lo,hi))},_=>bail!("unknown option {flag}")}}
- fs::create_dir_all(&out)?;let world=load(&input)?;if let Some(path)=&texture_path{init_textures(path,&world)?;}let scene=scene_json(&world,&input.to_string_lossy())?;fs::write(out.join("scene.json"),scene)?;let mut imgs=Vec::new();for v in V{let im=render(&world,v,960,720);im.save(out.join(format!("{}.png",v.name)))?;imgs.push((v.name.to_string(),im))}let im=top(&world,960,720);im.save(out.join("top.png"))?;imgs.push(("top".into(),im));let upper=upper_cutaway_world(&world);let im=render(&upper,V[1],960,720);im.save(out.join("upper_cutaway.png"))?;imgs.push(("upper_cutaway".into(),im));let miny=world.keys().map(|p|p.1).min().unwrap_or(0);let maxy=world.keys().map(|p|p.1).max().unwrap_or(miny);let minz=world.keys().map(|p|p.2).min().unwrap_or(0);let maxz=world.keys().map(|p|p.2).max().unwrap_or(minz);let zcut=(minz+maxz)/2;let front:World=world.iter().filter(|((_,_,z),_)|*z<=zcut).map(|(p,c)|(*p,c.clone())).collect();let im=render(&front,V[2],960,720);im.save(out.join("front_cutaway.png"))?;imgs.push(("front_cutaway".into(),im));if !candidates.is_empty()||!names.is_empty()||!regions.is_empty(){let min=[0,1,2].map(|j|world.keys().map(|p|[p.0,p.1,p.2][j]).min().unwrap_or(0));let max=[0,1,2].map(|j|world.keys().map(|p|[p.0,p.1,p.2][j]).max().unwrap_or(0));let selected:World=world.iter().filter(|(&(x,y,z),c)|{let n=c.state.name.strip_prefix("minecraft:").unwrap_or(&c.state.name);let mut gs=Vec::new();if y>=min[1]+(max[1]-min[1])*2/3&&(n.ends_with("_stairs")||n.ends_with("_slab")||n.contains("roof")){gs.push("roof_candidate")}if y<=min[1]+(max[1]-min[1])/5&&(n.contains("planks")||n.contains("stone")||n.contains("log")||n.contains("dirt")){gs.push("floor_candidate")}let boundary=x==min[0]||x==max[0]||z==min[2]||z==max[2];if boundary&&y>min[1]+(max[1]-min[1])/5&&y<max[1]&&(n.contains("planks")||n.contains("stone")||n.contains("log")||n.ends_with("_glass")||n.ends_with("_pane")){gs.push("wall_candidate")}let group_hit=candidates.iter().any(|g|gs.contains(&g.as_str()));let name_hit=names.iter().any(|q|n==q);let region_hit=regions.iter().any(|(lo,hi)|(0..3).all(|j|[x,y,z][j]>=lo[j].min(hi[j])&&[x,y,z][j]<=lo[j].max(hi[j])));!(group_hit||name_hit||region_hit)}).map(|(p,c)|(*p,c.clone())).collect();let im=render(&selected,V[1],960,720);im.save(out.join("selection_cutaway.png"))?;imgs.push(("selection_cutaway".into(),im));}else{let _=fs::remove_file(out.join("selection_cutaway.png"));}let mut y=miny;while y<=maxy{let layer:World=world.iter().filter(|((_,yy,_),_)|*yy==y).map(|(p,c)|(*p,c.clone())).collect();top(&layer,960,720).save(out.join(format!("layer_y{y:02}.png")))?;y+=3}contact(&imgs).save(out.join("contact_sheet.png"))?;println!("Visual previews saved in {}",out.display());Ok(())}
 
-#[cfg(test)]mod tests{use super::*;#[test]fn slab_is_half_height(){let s=State{name:"minecraft:spruce_slab".into(),props:HashMap::from([("type".into(),"bottom".into())])};let(c,a)=color(&s);let cell=Cell{color:c,alpha:a,state:s};let mut v=HashMap::new();shape(&mut v,(0,0,0),&cell,&HashMap::new());assert_eq!(v.len(),32);assert!(v.keys().all(|p|p.1<2));}#[test]fn stair_is_six_microcells(){let s=State{name:"minecraft:dark_oak_stairs".into(),props:HashMap::from([("facing".into(),"east".into()),("half".into(),"bottom".into())])};let(c,a)=color(&s);let cell=Cell{color:c,alpha:a,state:s};let mut v=HashMap::new();shape(&mut v,(0,0,0),&cell,&HashMap::new());assert_eq!(v.len(),48);}#[test]fn stair_corner_variants_change_footprint(){let count=|kind:&str|{let s=State{name:"minecraft:oak_stairs".into(),props:HashMap::from([("shape".into(),kind.into()),("facing".into(),"north".into()),("half".into(),"bottom".into())])};let(c,a)=color(&s);let mut v=HashMap::new();shape(&mut v,(0,0,0),&Cell{color:c,alpha:a,state:s},&HashMap::new());v.len()};assert_eq!(count("straight"),48);assert_eq!(count("outer_left"),40);assert_eq!(count("inner_right"),56);}#[test]fn blockstate_variant_selects_model_from_state_properties(){let root=env::temp_dir().join(format!("mcview-variants-{}",std::process::id()));let base=root.join("assets/minecraft");fs::create_dir_all(base.join("models/block")).unwrap();fs::create_dir_all(base.join("textures/block")).unwrap();fs::create_dir_all(base.join("blockstates")).unwrap();fs::write(base.join("blockstates/stone.json"),r#"{"variants":{"facing=north":{"model":"minecraft:block/north_model"},"facing=east":{"model":"minecraft:block/east_model"}}}"#).unwrap();for(model,tex,color)in[("north_model","north_tex",[200,0,0,255]),("east_model","east_tex",[0,0,200,255])]{fs::write(base.join(format!("models/block/{model}.json")),format!(r#"{{"textures":{{"all":"minecraft:block/{tex}"}}}}"#)).unwrap();RgbaImage::from_pixel(2,2,Rgba(color)).save(base.join(format!("textures/block/{tex}.png"))).unwrap();}let mk=|facing:&str|{let s=State{name:"minecraft:stone".into(),props:HashMap::from([("facing".into(),facing.into())])};let(c,a)=color(&s);Cell{color:c,alpha:a,state:s}};let north=mk("north");let east=mk("east");let w=HashMap::from([((0,0,0),north.clone()),((1,0,0),east.clone())]);let loaded=load_textures(&root,&w).unwrap();assert_eq!(loaded[&state_key(&north.state)][0].as_ref().unwrap().get_pixel(0,0)[0],200);assert_eq!(loaded[&state_key(&east.state)][0].as_ref().unwrap().get_pixel(0,0)[2],200);fs::remove_dir_all(root).unwrap();}#[test]fn texture_reference_aliases_resolve(){let refs=HashMap::from([("particle".to_owned(),"#pane".to_owned()),("pane".to_owned(),"minecraft:block/glass".to_owned())]);assert_eq!(resolve_texture(&["particle"],&refs).as_deref(),Some("glass"));}#[test]fn crop_and_campfire_shapes_are_not_solid_cubes(){for(name,props,want)in[("minecraft:wheat",HashMap::from([("age".to_owned(),"7".to_owned())]),48),("minecraft:campfire",HashMap::from([("lit".to_owned(),"true".to_owned())]),56)]{let s=State{name:name.into(),props};let(c,a)=color(&s);let mut v=HashMap::new();shape(&mut v,(0,0,0),&Cell{color:c,alpha:a,state:s},&HashMap::new());assert_eq!(v.len(),want);}}#[test]fn texture_loader_resolves_per_face_model_textures(){let root=env::temp_dir().join(format!("mcview-textures-{}",std::process::id()));let base=root.join("assets/minecraft");fs::create_dir_all(base.join("models/block")).unwrap();fs::create_dir_all(base.join("textures/block")).unwrap();fs::write(base.join("models/block/stone.json"),r#"{"textures":{"side":"minecraft:block/side_tex","top":"minecraft:block/top_tex","bottom":"minecraft:block/bottom_tex"}}"#).unwrap();for(name,color)in[("side_tex",[200,10,10,255]),("top_tex",[10,200,10,255]),("bottom_tex",[10,10,200,255])]{RgbaImage::from_pixel(2,2,Rgba(color)).save(base.join(format!("textures/block/{name}.png"))).unwrap();}let s=State{name:"minecraft:stone".into(),props:HashMap::new()};let(c,a)=color(&s);let world=HashMap::from([((0,0,0),Cell{color:c,alpha:a,state:s})]);let loaded=load_textures(&root,&world).unwrap();let faces=loaded.get(&state_key(&world.values().next().unwrap().state)).unwrap();assert_eq!(faces[0].as_ref().unwrap().get_pixel(0,0)[0],200);assert_eq!(faces[2].as_ref().unwrap().get_pixel(0,0)[1],200);assert_eq!(faces[3].as_ref().unwrap().get_pixel(0,0)[2],200);fs::remove_dir_all(root).unwrap();}#[test]fn diagnostics_flag_unsupported_sand_and_framed_opening(){let state=State{name:"minecraft:sand".into(),props:HashMap::new()};let(c,a)=color(&state);let mut w=HashMap::new();w.insert((1,1,1),Cell{color:c,alpha:a,state});let st=State{name:"minecraft:stone".into(),props:HashMap::new()};let(sc,sa)=color(&st);for p in [(0,0,1),(0,2,1),(0,1,0),(0,1,2)]{w.insert(p,Cell{color:sc,alpha:sa,state:st.clone()});}let d=diagnostics(&w,[0,0,0],[2,3,2]);assert!(d.iter().any(|i|i.kind=="unsupported_gravity_block"&&i.position==[1,1,1]));assert!(d.iter().any(|i|i.kind=="facade_opening_candidate"&&i.position==[0,1,1]));}#[test]fn face_uv_preserves_full_block_texture_edges(){assert_eq!(face_uv((0,0,0),(MICRO,MICRO,0),(0,0,-1)),(1.0,0.0));assert_eq!(face_uv((-MICRO,0,0),(0,MICRO,0),(1,0,0)),(0.0,0.0));}#[test]fn supersampled_render_keeps_requested_dimensions(){let state=State{name:"minecraft:stone".into(),props:HashMap::new()};let(c,a)=color(&state);let world=HashMap::from([((0,0,0),Cell{color:c,alpha:a,state})]);let image=render(&world,V[0],96,72);assert_eq!((image.width(),image.height()),(96,72));}#[test]fn sponge_palette_and_varint_data_load(){let root=Tag::Compound(HashMap::from([("Width".into(),Tag::Short(3)),("Height".into(),Tag::Short(1)),("Length".into(),Tag::Short(1)),("Palette".into(),Tag::Compound(HashMap::from([("minecraft:oak_log[axis=y]".into(),Tag::Int(0)),("minecraft:air".into(),Tag::Int(1))]))),("BlockData".into(),Tag::ByteArray(vec![0,1,0]))]));let w=load_sponge(&root).unwrap();assert_eq!(w.len(),2);assert_eq!(w[&(0,0,0)].state.p("axis",""),"y");assert_eq!(w[&(2,0,0)].state.name,"minecraft:oak_log");}#[test]fn scene_export_is_valid_json_and_has_bounds(){let s=State{name:"minecraft:stone".into(),props:HashMap::new()};let(c,a)=color(&s);let w=HashMap::from([((2,3,4),Cell{color:c,alpha:a,state:s})]);let json=scene_json(&w,"sample").unwrap();let v:serde_json::Value=serde_json::from_str(&json).unwrap();assert_eq!(v["schema_version"],1);assert_eq!(v["bounds"]["block_count"],1);assert_eq!(v["blocks"][0]["position"],serde_json::json!([2,3,4]));}#[test]fn open_east_trapdoor_is_oriented_on_east_edge(){let s=State{name:"minecraft:spruce_trapdoor".into(),props:HashMap::from([("open".into(),"true".into()),("facing".into(),"east".into())])};let(c,a)=color(&s);let mut v=HashMap::new();shape(&mut v,(0,0,0),&Cell{color:c,alpha:a,state:s},&HashMap::new());assert_eq!(v.len(),32);assert!(v.keys().all(|p|p.0>=2));}#[test]fn fence_infers_connection_to_adjacent_solid_block(){let fs=State{name:"minecraft:oak_fence".into(),props:HashMap::new()};let st=State{name:"minecraft:stone".into(),props:HashMap::new()};let(fc,fa)=color(&fs);let(sc,sa)=color(&st);let fence=Cell{color:fc,alpha:fa,state:fs};let mut w=HashMap::new();w.insert((0,0,0),fence.clone());w.insert((1,0,0),Cell{color:sc,alpha:sa,state:st});let mut v=HashMap::new();shape(&mut v,(0,0,0),&fence,&w);assert!(v.contains_key(&(2,0,2)));}}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::*;
+    use crate::model::*;
+    use crate::nbt::*;
+    use crate::render::*;
+    use crate::scene::*;
+    use crate::schematic::*;
+    use image::{Rgba, RgbaImage};
+    use std::collections::HashMap;
+    use std::{env, fs};
+
+    #[test]
+    fn slab_is_half_height() {
+        let s = State {
+            name: "minecraft:spruce_slab".into(),
+            props: HashMap::from([("type".into(), "bottom".into())]),
+        };
+        let (c, a) = color(&s);
+        let cell = Cell {
+            color: c,
+            alpha: a,
+            state: s,
+        };
+        let mut v = HashMap::new();
+        shape(&mut v, (0, 0, 0), &cell, &HashMap::new());
+        assert_eq!(v.len(), 32);
+        assert!(v.keys().all(|p| p.1 < 2));
+    }
+
+    #[test]
+    fn stair_is_six_microcells() {
+        let s = State {
+            name: "minecraft:dark_oak_stairs".into(),
+            props: HashMap::from([
+                ("facing".into(), "east".into()),
+                ("half".into(), "bottom".into()),
+            ]),
+        };
+        let (c, a) = color(&s);
+        let cell = Cell {
+            color: c,
+            alpha: a,
+            state: s,
+        };
+        let mut v = HashMap::new();
+        shape(&mut v, (0, 0, 0), &cell, &HashMap::new());
+        assert_eq!(v.len(), 48);
+    }
+
+    #[test]
+    fn stair_corner_variants_change_footprint() {
+        let count = |kind: &str| {
+            let s = State {
+                name: "minecraft:oak_stairs".into(),
+                props: HashMap::from([
+                    ("shape".into(), kind.into()),
+                    ("facing".into(), "north".into()),
+                    ("half".into(), "bottom".into()),
+                ]),
+            };
+            let (c, a) = color(&s);
+            let mut v = HashMap::new();
+            shape(
+                &mut v,
+                (0, 0, 0),
+                &Cell {
+                    color: c,
+                    alpha: a,
+                    state: s,
+                },
+                &HashMap::new(),
+            );
+            v.len()
+        };
+        assert_eq!(count("straight"), 48);
+        assert_eq!(count("outer_left"), 40);
+        assert_eq!(count("inner_right"), 56);
+    }
+
+    #[test]
+    fn blockstate_variant_selects_model_from_state_properties() {
+        let root = env::temp_dir().join(format!("mcview-variants-{}", std::process::id()));
+        let base = root.join("assets/minecraft");
+        fs::create_dir_all(base.join("models/block")).unwrap();
+        fs::create_dir_all(base.join("textures/block")).unwrap();
+        fs::create_dir_all(base.join("blockstates")).unwrap();
+        fs::write(base.join("blockstates/stone.json"), r#"{"variants":{"facing=north":{"model":"minecraft:block/north_model"},"facing=east":{"model":"minecraft:block/east_model"}}}"#).unwrap();
+        for (model, tex, color) in [
+            ("north_model", "north_tex", [200, 0, 0, 255]),
+            ("east_model", "east_tex", [0, 0, 200, 255]),
+        ] {
+            fs::write(
+                base.join(format!("models/block/{model}.json")),
+                format!(r#"{{"textures":{{"all":"minecraft:block/{tex}"}}}}"#),
+            )
+            .unwrap();
+            RgbaImage::from_pixel(2, 2, Rgba(color))
+                .save(base.join(format!("textures/block/{tex}.png")))
+                .unwrap();
+        }
+        let mk = |facing: &str| {
+            let s = State {
+                name: "minecraft:stone".into(),
+                props: HashMap::from([("facing".into(), facing.into())]),
+            };
+            let (c, a) = color(&s);
+            Cell {
+                color: c,
+                alpha: a,
+                state: s,
+            }
+        };
+        let north = mk("north");
+        let east = mk("east");
+        let w = HashMap::from([((0, 0, 0), north.clone()), ((1, 0, 0), east.clone())]);
+        let loaded = load_textures(&root, &w).unwrap();
+        assert_eq!(
+            loaded[&state_key(&north.state)][0]
+                .as_ref()
+                .unwrap()
+                .get_pixel(0, 0)[0],
+            200
+        );
+        assert_eq!(
+            loaded[&state_key(&east.state)][0]
+                .as_ref()
+                .unwrap()
+                .get_pixel(0, 0)[2],
+            200
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn texture_reference_aliases_resolve() {
+        let refs = HashMap::from([
+            ("particle".to_owned(), "#pane".to_owned()),
+            ("pane".to_owned(), "minecraft:block/glass".to_owned()),
+        ]);
+        assert_eq!(
+            resolve_texture(&["particle"], &refs).as_deref(),
+            Some("glass")
+        );
+    }
+
+    #[test]
+    fn crop_and_campfire_shapes_are_not_solid_cubes() {
+        for (name, props, want) in [
+            (
+                "minecraft:wheat",
+                HashMap::from([("age".to_owned(), "7".to_owned())]),
+                48,
+            ),
+            (
+                "minecraft:campfire",
+                HashMap::from([("lit".to_owned(), "true".to_owned())]),
+                56,
+            ),
+        ] {
+            let s = State {
+                name: name.into(),
+                props,
+            };
+            let (c, a) = color(&s);
+            let mut v = HashMap::new();
+            shape(
+                &mut v,
+                (0, 0, 0),
+                &Cell {
+                    color: c,
+                    alpha: a,
+                    state: s,
+                },
+                &HashMap::new(),
+            );
+            assert_eq!(v.len(), want);
+        }
+    }
+
+    #[test]
+    fn texture_loader_resolves_per_face_model_textures() {
+        let root = env::temp_dir().join(format!("mcview-textures-{}", std::process::id()));
+        let base = root.join("assets/minecraft");
+        fs::create_dir_all(base.join("models/block")).unwrap();
+        fs::create_dir_all(base.join("textures/block")).unwrap();
+        fs::write(base.join("models/block/stone.json"), r#"{"textures":{"side":"minecraft:block/side_tex","top":"minecraft:block/top_tex","bottom":"minecraft:block/bottom_tex"}}"#).unwrap();
+        for (name, color) in [
+            ("side_tex", [200, 10, 10, 255]),
+            ("top_tex", [10, 200, 10, 255]),
+            ("bottom_tex", [10, 10, 200, 255]),
+        ] {
+            RgbaImage::from_pixel(2, 2, Rgba(color))
+                .save(base.join(format!("textures/block/{name}.png")))
+                .unwrap();
+        }
+        let s = State {
+            name: "minecraft:stone".into(),
+            props: HashMap::new(),
+        };
+        let (c, a) = color(&s);
+        let world = HashMap::from([(
+            (0, 0, 0),
+            Cell {
+                color: c,
+                alpha: a,
+                state: s,
+            },
+        )]);
+        let loaded = load_textures(&root, &world).unwrap();
+        let faces = loaded
+            .get(&state_key(&world.values().next().unwrap().state))
+            .unwrap();
+        assert_eq!(faces[0].as_ref().unwrap().get_pixel(0, 0)[0], 200);
+        assert_eq!(faces[2].as_ref().unwrap().get_pixel(0, 0)[1], 200);
+        assert_eq!(faces[3].as_ref().unwrap().get_pixel(0, 0)[2], 200);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn diagnostics_flag_unsupported_sand_and_framed_opening() {
+        let state = State {
+            name: "minecraft:sand".into(),
+            props: HashMap::new(),
+        };
+        let (c, a) = color(&state);
+        let mut w = HashMap::new();
+        w.insert(
+            (1, 1, 1),
+            Cell {
+                color: c,
+                alpha: a,
+                state,
+            },
+        );
+        let st = State {
+            name: "minecraft:stone".into(),
+            props: HashMap::new(),
+        };
+        let (sc, sa) = color(&st);
+        for p in [(0, 0, 1), (0, 2, 1), (0, 1, 0), (0, 1, 2)] {
+            w.insert(
+                p,
+                Cell {
+                    color: sc,
+                    alpha: sa,
+                    state: st.clone(),
+                },
+            );
+        }
+        let d = diagnostics(&w, [0, 0, 0], [2, 3, 2]);
+        assert!(d
+            .iter()
+            .any(|i| i.kind == "unsupported_gravity_block" && i.position == [1, 1, 1]));
+        assert!(d
+            .iter()
+            .any(|i| i.kind == "facade_opening_candidate" && i.position == [0, 1, 1]));
+    }
+
+    #[test]
+    fn face_uv_preserves_full_block_texture_edges() {
+        assert_eq!(
+            face_uv((0, 0, 0), (MICRO, MICRO, 0), (0, 0, -1)),
+            (1.0, 0.0)
+        );
+        assert_eq!(
+            face_uv((-MICRO, 0, 0), (0, MICRO, 0), (1, 0, 0)),
+            (0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn supersampled_render_keeps_requested_dimensions() {
+        let state = State {
+            name: "minecraft:stone".into(),
+            props: HashMap::new(),
+        };
+        let (c, a) = color(&state);
+        let world = HashMap::from([(
+            (0, 0, 0),
+            Cell {
+                color: c,
+                alpha: a,
+                state,
+            },
+        )]);
+        let image = render(&world, V[0], 96, 72);
+        assert_eq!((image.width(), image.height()), (96, 72));
+    }
+
+    #[test]
+    fn sponge_palette_and_varint_data_load() {
+        let root = Tag::Compound(HashMap::from([
+            ("Width".into(), Tag::Short(3)),
+            ("Height".into(), Tag::Short(1)),
+            ("Length".into(), Tag::Short(1)),
+            (
+                "Palette".into(),
+                Tag::Compound(HashMap::from([
+                    ("minecraft:oak_log[axis=y]".into(), Tag::Int(0)),
+                    ("minecraft:air".into(), Tag::Int(1)),
+                ])),
+            ),
+            ("BlockData".into(), Tag::ByteArray(vec![0, 1, 0])),
+        ]));
+        let w = load_sponge(&root).unwrap();
+        assert_eq!(w.len(), 2);
+        assert_eq!(w[&(0, 0, 0)].state.p("axis", ""), "y");
+        assert_eq!(w[&(2, 0, 0)].state.name, "minecraft:oak_log");
+    }
+
+    #[test]
+    fn scene_export_is_valid_json_and_has_bounds() {
+        let s = State {
+            name: "minecraft:stone".into(),
+            props: HashMap::new(),
+        };
+        let (c, a) = color(&s);
+        let w = HashMap::from([(
+            (2, 3, 4),
+            Cell {
+                color: c,
+                alpha: a,
+                state: s,
+            },
+        )]);
+        let json = scene_json(&w, "sample").unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["schema_version"], 1);
+        assert_eq!(v["bounds"]["block_count"], 1);
+        assert_eq!(v["blocks"][0]["position"], serde_json::json!([2, 3, 4]));
+    }
+
+    #[test]
+    fn open_east_trapdoor_is_oriented_on_east_edge() {
+        let s = State {
+            name: "minecraft:spruce_trapdoor".into(),
+            props: HashMap::from([
+                ("open".into(), "true".into()),
+                ("facing".into(), "east".into()),
+            ]),
+        };
+        let (c, a) = color(&s);
+        let mut v = HashMap::new();
+        shape(
+            &mut v,
+            (0, 0, 0),
+            &Cell {
+                color: c,
+                alpha: a,
+                state: s,
+            },
+            &HashMap::new(),
+        );
+        assert_eq!(v.len(), 32);
+        assert!(v.keys().all(|p| p.0 >= 2));
+    }
+
+    #[test]
+    fn fence_infers_connection_to_adjacent_solid_block() {
+        let fs = State {
+            name: "minecraft:oak_fence".into(),
+            props: HashMap::new(),
+        };
+        let st = State {
+            name: "minecraft:stone".into(),
+            props: HashMap::new(),
+        };
+        let (fc, fa) = color(&fs);
+        let (sc, sa) = color(&st);
+        let fence = Cell {
+            color: fc,
+            alpha: fa,
+            state: fs,
+        };
+        let mut w = HashMap::new();
+        w.insert((0, 0, 0), fence.clone());
+        w.insert(
+            (1, 0, 0),
+            Cell {
+                color: sc,
+                alpha: sa,
+                state: st,
+            },
+        );
+        let mut v = HashMap::new();
+        shape(&mut v, (0, 0, 0), &fence, &w);
+        assert!(v.contains_key(&(2, 0, 2)));
+    }
+}
